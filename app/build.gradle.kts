@@ -4,7 +4,9 @@ plugins {
 }
 
 android {
-  compileSdk = 35
+  compileSdk {
+    version = release(37)
+  }
   namespace = "com.zakir.chromefetch"
 
   defaultConfig {
