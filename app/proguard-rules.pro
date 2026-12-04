@@ -1,0 +1,10 @@
+-keep class com.zakir.chromefetch.MainHook { *; }
+-dontwarn io.github.libxposed.api.**
+-keep class com.zakir.chromefetch.ui.MainActivity { *; }
+-keep class com.zakir.chromefetch.ui.QuickPickActivity { *; }
+-keep class com.zakir.chromefetch.provider.BridgeProvider { *; }
+-keep class com.zakir.chromefetch.download.DownloadService { *; }
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+-keep class cc.nanio.tug.core.model.** { *; }
+-keep class cc.nanio.tug.core.engine.http.HttpMeta { *; }
+-keep class cc.nanio.tug.core.engine.http.HttpMeta$Companion { *; }
