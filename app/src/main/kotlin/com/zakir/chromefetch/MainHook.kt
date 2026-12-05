@@ -25,30 +25,40 @@ class MainHook : XposedModule() {
 
   override fun onPackageReady(param: PackageReadyParam) {
     if (!isMainProcess) return
-    if (param.packageName == DownloaderRouter.MODULE_PACKAGE ||
-        param.packageName == "com.google.android.webview") {
+    val pkg = param.packageName
+    if (pkg == DownloaderRouter.MODULE_PACKAGE || pkg in DownloadHook.PROTECTED_SYSTEM_PACKAGES) {
       return
     }
     val pkgLoader = param.classLoader
-    XposedApi.log("Package ready: ${param.packageName}")
+    XposedApi.log("Package ready: $pkg")
 
-    DownloadHook.init(pkgLoader, pkgLoader, null, param.packageName)
+    val hasChromium =
+        runCatching { pkgLoader.loadClass("org.chromium.ui.base.WindowAndroid") }.getOrNull() != null
 
-    if (!hookWindowAndroid(pkgLoader, pkgLoader, param.packageName)) {
-      runCatching {
-        val attach =
-            Application::class.java.getDeclaredMethod("attach", Context::class.java).apply {
-              isAccessible = true
+    DownloadHook.init(pkgLoader, pkgLoader, null, pkg)
+
+    // Hook Application.attach() to obtain runtime Context (for non-Chromium apps as well as split
+    // Chromium APKs where WindowAndroid loads after attach()).
+    runCatching {
+          val attach =
+              Application::class.java.getDeclaredMethod("attach", Context::class.java).apply {
+                isAccessible = true
+              }
+          attach.hookAfter { hookParam ->
+            val baseCtx = hookParam.args.getOrNull(0) as? Context ?: return@hookAfter
+            val app = hookParam.thisObjectOrNull as? Context ?: baseCtx
+            val appLoader = app.classLoader ?: pkgLoader
+            DownloadHook.init(appLoader, pkgLoader, app, pkg)
+            if (!hasChromium) {
+              DownloadHook.reportNonBrowserApp(app, pkg)
+              hookWindowAndroid(appLoader, pkgLoader, pkg)
             }
-        attach.hookAfter { hookParam ->
-          val baseCtx = hookParam.args.getOrNull(0) as? Context ?: return@hookAfter
-          val app = hookParam.thisObjectOrNull as? Context ?: baseCtx
-          val appLoader = app.classLoader ?: pkgLoader
-          DownloadHook.init(appLoader, pkgLoader, app, param.packageName)
-          hookWindowAndroid(appLoader, pkgLoader, param.packageName)
+          }
         }
-      }
-          .onFailure { XposedApi.log("Application.attach hook skipped for ${param.packageName}", it) }
+        .onFailure { XposedApi.log("Application.attach hook skipped for $pkg", it) }
+
+    if (hasChromium) {
+      hookWindowAndroid(pkgLoader, pkgLoader, pkg)
     }
   }
 
@@ -74,7 +84,8 @@ class MainHook : XposedModule() {
       ctor.hookAfter { hookParam ->
         val ctx = hookParam.args.getOrNull(0) as? Context ?: return@hookAfter
         val runtimeLoader =
-            if (ctx is Activity) ctx.classLoader ?: primaryLoader else ctx.classLoader ?: primaryLoader
+            if (ctx is Activity) ctx.classLoader ?: primaryLoader
+            else ctx.classLoader ?: primaryLoader
         DownloadHook.init(runtimeLoader, fallbackLoader, ctx, pkgName)
       }
     }

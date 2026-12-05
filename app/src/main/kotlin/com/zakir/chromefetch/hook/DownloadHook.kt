@@ -1,11 +1,14 @@
 package com.zakir.chromefetch.hook
 
 import android.app.Activity
+import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Pair
 import com.zakir.chromefetch.config.DownloadRequest
 import com.zakir.chromefetch.config.DownloaderRouter
 import java.lang.ref.WeakReference
@@ -14,6 +17,7 @@ import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 
 private data class CapturedItem(
     val nameSpace: String,
@@ -34,16 +38,39 @@ private data class CapturedItem(
 
 object DownloadHook {
 
+  val PROTECTED_SYSTEM_PACKAGES =
+      setOf(
+          "android",
+          "com.android.systemui",
+          "com.android.providers.downloads",
+          "com.android.providers.downloads.ui",
+          "com.android.vending",
+          "com.google.android.gms",
+          "com.google.android.gsf",
+          "com.android.packageinstaller",
+          "com.google.android.packageinstaller",
+          "com.miui.packageinstaller",
+          "com.sec.android.app.samsungapps",
+          "com.samsung.android.galaxyapps",
+          "com.huawei.appmarket",
+          "com.xiaomi.market",
+          "com.android.updater",
+          "com.google.android.webview",
+      )
+
   @Volatile private var itemBridgeHooked = false
   @Volatile private var aggregatorHooked = false
   @Volatile private var controllerHooked = false
+  @Volatile private var dmHooked = false
   @Volatile private var appContext: Context? = null
   @Volatile private var activityContext: WeakReference<Activity>? = null
   @Volatile private var packageName: String = ""
   @Volatile private var warmedUp = false
+  @Volatile private var reportedScoped = false
 
   private val capturedItems = Collections.synchronizedMap(WeakHashMap<Any, CapturedItem>())
   private val seenKeys = Collections.synchronizedSet(LinkedHashSet<String>())
+  private val recentUrls = ConcurrentHashMap<String, Long>()
 
   fun updateContext(ctx: Context?, pkg: String) {
     if (packageName.isEmpty()) packageName = pkg
@@ -59,6 +86,34 @@ object DownloadHook {
     }
   }
 
+  fun reportNonBrowserApp(ctx: Context, pkg: String) {
+    if (reportedScoped || pkg in PROTECTED_SYSTEM_PACKAGES || pkg == DownloaderRouter.MODULE_PACKAGE) {
+      return
+    }
+    reportedScoped = true
+    val appCtx = ctx.applicationContext ?: ctx
+    Thread {
+          runCatching {
+            val pm = appCtx.packageManager
+            val label =
+                runCatching {
+                      @Suppress("DEPRECATION")
+                      pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+                    }
+                    .getOrDefault(pkg)
+            val bundle =
+                android.os.Bundle().apply {
+                  putString("package", pkg)
+                  putString("label", label)
+                }
+            appCtx.contentResolver.call(
+                Uri.parse(DownloaderRouter.AUTHORITY), "reportScopedApp", null, bundle)
+          }
+        }
+        .apply { isDaemon = true }
+        .start()
+  }
+
   fun init(primaryLoader: ClassLoader, fallbackLoader: ClassLoader, ctx: Context?, pkg: String) {
     updateContext(ctx, pkg)
     if (!itemBridgeHooked) {
@@ -69,6 +124,9 @@ object DownloadHook {
     }
     if (!controllerHooked) {
       controllerHooked = hookLegacyDownloadController(primaryLoader, fallbackLoader)
+    }
+    if (!dmHooked) {
+      dmHooked = hookAndroidDownloadManager()
     }
   }
 
@@ -318,6 +376,7 @@ object DownloadHook {
     }
 
     val targetUrl = captured.url.ifBlank { captured.originalUrl }
+    markUrlRecent(targetUrl)
     val launchCtx = currentLaunchContext() ?: ipcCtx
     XposedApi.log(
         "Intercepted download '${captured.title}' ($targetUrl, target=${config.target})")
@@ -481,6 +540,7 @@ object DownloadHook {
               sourcePackage = packageName,
           )
       val launchCtx = currentLaunchContext() ?: ipcCtx
+      markUrlRecent(url)
       if (DownloaderRouter.routeFromHook(launchCtx, ipcCtx, config, request) &&
           config.cancelChromeDownload) {
         param.result = null
@@ -488,6 +548,125 @@ object DownloadHook {
     }
     XposedApi.log("Hooked DownloadController.enqueueAndroidDownloadManagerRequest in $packageName")
     return true
+  }
+
+  private fun hookAndroidDownloadManager(): Boolean {
+    val enqueue =
+        findMethodOrNull(DownloadManager::class.java) {
+          name == "enqueue" && parameterTypes.size == 1
+        }
+            ?: return false
+
+    enqueue.hookBefore { param ->
+      val dmReq = param.args.getOrNull(0) ?: return@hookBefore
+      val dmObj = param.thisObjectOrNull
+      val dmCtx =
+          appContext
+              ?: activityContext?.get()
+              ?: extractDmContext(dmObj)
+              ?: currentApplicationFallback()
+              ?: return@hookBefore
+
+      val pkg = packageName.ifBlank { dmCtx.packageName }
+      if (pkg in PROTECTED_SYSTEM_PACKAGES || pkg == DownloaderRouter.MODULE_PACKAGE) {
+        return@hookBefore
+      }
+
+      val config = DownloaderRouter.fetchConfig(dmCtx)
+      if (!config.enabled || !config.interceptDownloadManager) return@hookBefore
+      if (pkg in config.disabledDmPackages) return@hookBefore
+
+      val reqFields = dmReq::class.java.declaredFields.onEach { it.isAccessible = true }
+      val uri = reqFields.firstOrNull { it.name == "mUri" }?.get(dmReq) as? Uri ?: return@hookBefore
+      val url = uri.toString()
+      if (!url.startsWith("http://", ignoreCase = true) &&
+          !url.startsWith("https://", ignoreCase = true)) {
+        return@hookBefore
+      }
+
+      // Leave app-private asset/cache/OBB downloads to native DownloadManager so internal callers
+      // expecting files under /Android/data/ or /Android/obb/ never break.
+      val destUri = reqFields.firstOrNull { it.name == "mDestinationUri" }?.get(dmReq) as? Uri
+      val destPath = destUri?.toString().orEmpty()
+      if (destPath.contains("/Android/data/", ignoreCase = true) ||
+          destPath.contains("/Android/obb/", ignoreCase = true)) {
+        return@hookBefore
+      }
+
+      // Skip if the Chromium hook already routed this exact URL moments earlier.
+      if (wasUrlSeenRecently(url)) return@hookBefore
+
+      val title = (reqFields.firstOrNull { it.name == "mTitle" }?.get(dmReq) as? CharSequence)?.toString().orEmpty()
+      val mimeType = reqFields.firstOrNull { it.name == "mMimeType" }?.get(dmReq) as? String ?: ""
+      val destName = destUri?.lastPathSegment.orEmpty()
+      val fileName = destName.ifBlank { title }
+
+      var userAgent = ""
+      var cookie = ""
+      var referrer = ""
+      @Suppress("UNCHECKED_CAST")
+      val headers = reqFields.firstOrNull { it.name == "mRequestHeaders" }?.get(dmReq) as? List<Pair<String, String>>
+      headers?.forEach { pair ->
+        val k = pair.first ?: return@forEach
+        val v = pair.second ?: return@forEach
+        when {
+          k.equals("User-Agent", ignoreCase = true) -> userAgent = v
+          k.equals("Cookie", ignoreCase = true) -> cookie = v
+          k.equals("Referer", ignoreCase = true) -> referrer = v
+        }
+      }
+
+      val request =
+          DownloadRequest(
+              url = url,
+              fileName = fileName,
+              mimeType = mimeType,
+              referrer = referrer,
+              userAgent = userAgent,
+              cookie = cookie,
+              totalBytes = -1L,
+              sourcePackage = pkg,
+          )
+      XposedApi.log("Intercepted DownloadManager.enqueue from $pkg: $url")
+      markUrlRecent(url)
+      val launchCtx = currentLaunchContext() ?: dmCtx
+      if (DownloaderRouter.routeFromHook(launchCtx, dmCtx, config, request)) {
+        // Return a valid positive synthetic ID so callers don't treat the handoff as a failure.
+        param.result = System.currentTimeMillis()
+      }
+    }
+    XposedApi.log("Hooked android.app.DownloadManager.enqueue in $packageName")
+    return true
+  }
+
+  private fun extractDmContext(dm: Any?): Context? {
+    if (dm == null) return null
+    val field =
+        dm::class.java.declaredFields.firstOrNull { it.name == "mContext" }?.apply {
+          isAccessible = true
+        }
+    return runCatching { field?.get(dm) as? Context }.getOrNull()
+  }
+
+  private fun currentApplicationFallback(): Context? =
+      runCatching {
+            val cls = Class.forName("android.app.ActivityThread")
+            cls.getDeclaredMethod("currentApplication").apply { isAccessible = true }.invoke(null)
+                as? Context
+          }
+          .getOrNull()
+
+  private fun markUrlRecent(url: String) {
+    val now = System.currentTimeMillis()
+    recentUrls[url] = now
+    if (recentUrls.size > 64) {
+      recentUrls.entries.removeIf { now - it.value > 5_000L }
+    }
+  }
+
+  private fun wasUrlSeenRecently(url: String): Boolean {
+    val prev = recentUrls[url] ?: return false
+    return System.currentTimeMillis() - prev < 3_000L
   }
 
   private fun shouldIntercept(item: CapturedItem, minSizeMb: Int): Boolean {

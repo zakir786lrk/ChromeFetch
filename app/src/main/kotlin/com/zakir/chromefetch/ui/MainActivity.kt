@@ -86,6 +86,7 @@ import com.zakir.chromefetch.download.TugRuntime
 import com.zakir.chromefetch.download.formatEta
 import com.zakir.chromefetch.download.formatSize
 import com.zakir.chromefetch.download.formatSpeed
+import com.zakir.chromefetch.provider.ScopedAppsStore
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -468,6 +469,51 @@ private fun TargetsAndRulesTab(
                 },
             ) {
               Text(if (ignoringBattery) "Settings" else "Allow")
+            }
+          }
+          val scopedApps = remember(refreshTick) { ScopedAppsStore.list(context) }
+          HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text("Route app DownloadManager (Safe)", style = MaterialTheme.typography.titleSmall)
+              Text(
+                  "Intercepts DownloadManager.enqueue() in apps checked in LSPosed; skips Play Store, system apps, and /Android/data/",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+                checked = config.interceptDownloadManager,
+                onCheckedChange = {
+                  onConfigChange(config.copy(interceptDownloadManager = it))
+                },
+            )
+          }
+          if (config.interceptDownloadManager && scopedApps.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            scopedApps.forEach { app ->
+              val enabledForApp = app.packageName !in config.disabledDmPackages
+              Row(
+                  modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(app.label, style = MaterialTheme.typography.bodyMedium)
+                  Text(
+                      app.packageName,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                Switch(
+                    checked = enabledForApp,
+                    onCheckedChange = { checked ->
+                      val next = config.disabledDmPackages.toMutableSet()
+                      if (checked) next.remove(app.packageName) else next.add(app.packageName)
+                      onConfigChange(config.copy(disabledDmPackages = next))
+                    },
+                )
+              }
             }
           }
         }

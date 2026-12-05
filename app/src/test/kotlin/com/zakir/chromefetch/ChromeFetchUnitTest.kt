@@ -44,4 +44,10 @@ class ChromeFetchUnitTest {
     assertEquals("1m 05s", formatEta(65))
     assertEquals("application/pdf", PublicDownloads.resolveMime("doc.pdf", "application/octet-stream"))
   }
+
+  @Test
+  fun parsePackageSetTrimsAndDeduplicates() {
+    val parsed = FetchConfig.parsePackageSet(" com.foo.app , , com.bar.app , com.foo.app ")
+    assertEquals(setOf("com.foo.app", "com.bar.app"), parsed)
+  }
 }

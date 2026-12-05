@@ -2,12 +2,39 @@ package com.zakir.chromefetch.provider
 
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.Context
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
 import com.zakir.chromefetch.config.DownloadRequest
 import com.zakir.chromefetch.config.FetchConfig
 import com.zakir.chromefetch.download.TugRuntime
+import org.json.JSONObject
+
+data class ScopedAppRecord(val packageName: String, val label: String)
+
+object ScopedAppsStore {
+  private const val PREFS = "chromefetch_scoped_apps"
+  private const val KEY = "apps_json"
+
+  fun record(context: Context, packageName: String, label: String) {
+    if (packageName.isBlank()) return
+    val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    val obj = runCatching { JSONObject(prefs.getString(KEY, "{}") ?: "{}") }.getOrDefault(JSONObject())
+    obj.put(packageName, label.ifBlank { packageName })
+    prefs.edit().putString(KEY, obj.toString()).apply()
+  }
+
+  fun list(context: Context): List<ScopedAppRecord> {
+    val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    val obj = runCatching { JSONObject(prefs.getString(KEY, "{}") ?: "{}") }.getOrDefault(JSONObject())
+    return obj.keys()
+        .asSequence()
+        .map { pkg -> ScopedAppRecord(pkg, obj.optString(pkg, pkg)) }
+        .sortedBy { it.label.lowercase() }
+        .toList()
+  }
+}
 
 class BridgeProvider : ContentProvider() {
 
@@ -19,6 +46,12 @@ class BridgeProvider : ContentProvider() {
       "ping" -> Bundle().apply { putBoolean("ok", true) }
       "warmup" -> {
         TugRuntime.ensureInitialized(ctx)
+        Bundle().apply { putBoolean("ok", true) }
+      }
+      "reportScopedApp" -> {
+        val pkg = extras?.getString("package").orEmpty()
+        val label = extras?.getString("label").orEmpty()
+        ScopedAppsStore.record(ctx, pkg, label)
         Bundle().apply { putBoolean("ok", true) }
       }
       "getConfig" -> {

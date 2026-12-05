@@ -12,6 +12,8 @@ data class FetchConfig(
     val maxConcurrent: Int = 3,
     val wifiOnly: Boolean = false,
     val speedLimitKib: Long = 0L,
+    val interceptDownloadManager: Boolean = true,
+    val disabledDmPackages: Set<String> = emptySet(),
 ) {
   fun toBundle(): Bundle =
       Bundle().apply {
@@ -23,6 +25,8 @@ data class FetchConfig(
         putInt(KEY_MAX_CONCURRENT, maxConcurrent)
         putBoolean(KEY_WIFI_ONLY, wifiOnly)
         putLong(KEY_SPEED_LIMIT_KIB, speedLimitKib)
+        putBoolean(KEY_INTERCEPT_DM, interceptDownloadManager)
+        putString(KEY_DISABLED_DM_PKGS, disabledDmPackages.joinToString(","))
       }
 
   companion object {
@@ -40,11 +44,16 @@ data class FetchConfig(
     private const val KEY_MAX_CONCURRENT = "max_concurrent"
     private const val KEY_WIFI_ONLY = "wifi_only"
     private const val KEY_SPEED_LIMIT_KIB = "speed_limit_kib"
+    private const val KEY_INTERCEPT_DM = "intercept_dm"
+    private const val KEY_DISABLED_DM_PKGS = "disabled_dm_pkgs"
 
     fun packageFromTarget(target: String): String? =
         if (target.startsWith(TARGET_PKG_PREFIX)) target.removePrefix(TARGET_PKG_PREFIX) else null
 
     fun targetForPackage(packageName: String): String = "$TARGET_PKG_PREFIX$packageName"
+
+    fun parsePackageSet(raw: String?): Set<String> =
+        raw?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet().orEmpty()
 
     fun load(context: Context): FetchConfig {
       val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -57,6 +66,8 @@ data class FetchConfig(
           maxConcurrent = prefs.getInt(KEY_MAX_CONCURRENT, 3).coerceIn(1, 6),
           wifiOnly = prefs.getBoolean(KEY_WIFI_ONLY, false),
           speedLimitKib = prefs.getLong(KEY_SPEED_LIMIT_KIB, 0L).coerceAtLeast(0L),
+          interceptDownloadManager = prefs.getBoolean(KEY_INTERCEPT_DM, true),
+          disabledDmPackages = parsePackageSet(prefs.getString(KEY_DISABLED_DM_PKGS, "")),
       )
     }
 
@@ -72,6 +83,8 @@ data class FetchConfig(
           .putInt(KEY_MAX_CONCURRENT, config.maxConcurrent.coerceIn(1, 6))
           .putBoolean(KEY_WIFI_ONLY, config.wifiOnly)
           .putLong(KEY_SPEED_LIMIT_KIB, config.speedLimitKib.coerceAtLeast(0L))
+          .putBoolean(KEY_INTERCEPT_DM, config.interceptDownloadManager)
+          .putString(KEY_DISABLED_DM_PKGS, config.disabledDmPackages.joinToString(","))
           .apply()
     }
 
@@ -86,6 +99,8 @@ data class FetchConfig(
           maxConcurrent = bundle.getInt(KEY_MAX_CONCURRENT, 3).coerceIn(1, 6),
           wifiOnly = bundle.getBoolean(KEY_WIFI_ONLY, false),
           speedLimitKib = bundle.getLong(KEY_SPEED_LIMIT_KIB, 0L).coerceAtLeast(0L),
+          interceptDownloadManager = bundle.getBoolean(KEY_INTERCEPT_DM, true),
+          disabledDmPackages = parsePackageSet(bundle.getString(KEY_DISABLED_DM_PKGS, "")),
       )
     }
   }
