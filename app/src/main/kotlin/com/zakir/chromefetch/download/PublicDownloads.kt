@@ -149,9 +149,32 @@ object PublicDownloads {
     }
   }
 
+  private val fallbackMime =
+      mapOf(
+          "apk" to "application/vnd.android.package-archive",
+          "pdf" to "application/pdf",
+          "zip" to "application/zip",
+          "7z" to "application/x-7z-compressed",
+          "rar" to "application/vnd.rar",
+          "tar" to "application/x-tar",
+          "gz" to "application/gzip",
+          "mp4" to "video/mp4",
+          "mkv" to "video/x-matroska",
+          "webm" to "video/webm",
+          "mp3" to "audio/mpeg",
+          "m4a" to "audio/mp4",
+          "flac" to "audio/flac",
+          "jpg" to "image/jpeg",
+          "jpeg" to "image/jpeg",
+          "png" to "image/png",
+          "webp" to "image/webp",
+          "txt" to "text/plain",
+      )
+
   fun mimeOf(name: String): String {
     val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-    return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+    val platformMime = runCatching { MimeTypeMap.getSingleton()?.getMimeTypeFromExtension(ext) }.getOrNull()
+    return platformMime ?: fallbackMime[ext] ?: "application/octet-stream"
   }
 
   fun resolveMime(fileName: String, mimeHint: String): String {
