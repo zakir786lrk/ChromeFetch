@@ -115,7 +115,15 @@ class DownloadService : Service() {
     val summary =
         buildString {
           append(current.name)
-          if (!indeterminate) append(" • $percent%")
+          val total = current.total
+          if (!indeterminate) {
+            append(" • $percent%")
+            if (total != null && total > 0L) {
+              append(" (${formatSize(current.downloaded)}/${formatSize(total)})")
+            }
+          } else if (downloaded > 0L) {
+            append(" • ${formatSize(downloaded)}")
+          }
           if (stats.downloadBps > 0L) append(" • ${formatSpeed(stats.downloadBps)}")
           if (active.size > 1) append(" (+${active.size - 1})")
         }
@@ -145,6 +153,9 @@ class DownloadService : Service() {
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setProgress(100, percent, indeterminate)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+    }
     if (activeCount > 0) {
       val pauseIntent =
           PendingIntent.getService(
@@ -244,8 +255,12 @@ class DownloadService : Service() {
     val nm = getSystemService(NotificationManager::class.java)
     nm.createNotificationChannel(
         NotificationChannel(
-                CHANNEL_PROGRESS, "Active Downloads", NotificationManager.IMPORTANCE_LOW)
-            .apply { setShowBadge(false) })
+                CHANNEL_PROGRESS, "Active Downloads", NotificationManager.IMPORTANCE_DEFAULT)
+            .apply {
+              setShowBadge(false)
+              setSound(null, null)
+              enableVibration(false)
+            })
     nm.createNotificationChannel(
         NotificationChannel(
             CHANNEL_DONE, "Completed Downloads", NotificationManager.IMPORTANCE_DEFAULT))
@@ -253,7 +268,7 @@ class DownloadService : Service() {
 
   companion object {
     private const val ACTION_PAUSE_ALL = "com.zakir.chromefetch.PAUSE_ALL"
-    private const val CHANNEL_PROGRESS = "chromefetch_progress"
+    private const val CHANNEL_PROGRESS = "chromefetch_progress_v2"
     private const val CHANNEL_DONE = "chromefetch_done"
     private const val PROGRESS_NOTIF_ID = 1001
     private const val NOTIFY_INTERVAL_MS = 850L

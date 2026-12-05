@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
 import com.zakir.chromefetch.hook.XposedApi
 
@@ -48,8 +50,14 @@ object DownloaderRouter {
         if (!ok) {
           // Fallback: launch QuickPickActivity with auto-enqueue so foreground activity context
           // starts the service even on strict background-FGS OEM ROMs.
-          launchQuickPick(launchContext, request, autoBuiltin = true, threads = config.threads)
+          val launched =
+              launchQuickPick(launchContext, request, autoBuiltin = true, threads = config.threads)
+          if (launched) {
+            showToast(ipcContext, "ChromeFetch: Added ${shortName(request)} (${config.threads}t)")
+          }
+          launched
         } else {
+          showToast(ipcContext, "ChromeFetch: Added ${shortName(request)} (${config.threads}t)")
           true
         }
       }
@@ -61,9 +69,37 @@ object DownloaderRouter {
       }
       else -> {
         val pkg = FetchConfig.packageFromTarget(config.target)
-        if (pkg != null) launchExternalPackage(launchContext, pkg, request)
-        else launchExternalChooser(launchContext, request)
+        if (pkg != null) {
+          val ok = launchExternalPackage(launchContext, pkg, request)
+          if (ok) {
+            showToast(ipcContext, "ChromeFetch: Sent to ${resolveLabel(ipcContext, pkg)}")
+          }
+          ok
+        } else {
+          launchExternalChooser(launchContext, request)
+        }
       }
+    }
+  }
+
+  private fun shortName(request: DownloadRequest): String {
+    val raw =
+        request.fileName.ifBlank {
+          request.url.substringAfterLast('/').substringBefore('?').ifBlank { "download" }
+        }
+    return if (raw.length > 32) raw.take(29) + "…" else raw
+  }
+
+  private fun resolveLabel(context: Context, packageName: String): String =
+      runCatching {
+            val pm = context.packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString()
+          }
+          .getOrDefault(packageName)
+
+  private fun showToast(context: Context, message: String) {
+    Handler(Looper.getMainLooper()).post {
+      runCatching { Toast.makeText(context, message, Toast.LENGTH_SHORT).show() }
     }
   }
 
