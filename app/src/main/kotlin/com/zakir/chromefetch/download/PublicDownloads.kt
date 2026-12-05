@@ -1,5 +1,6 @@
 package com.zakir.chromefetch.download
 
+import android.app.DownloadManager
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
@@ -34,7 +35,7 @@ object PublicDownloads {
 
   fun publish(context: Context, source: File, preferredName: String, mimeHint: String): PublishResult {
     if (!source.exists()) return PublishResult.Failure("Source file missing: ${source.name}")
-    val mime = mimeHint.takeIf { it.isNotBlank() && it != "*/*" } ?: mimeOf(preferredName)
+    val mime = resolveMime(preferredName, mimeHint)
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       publishViaMediaStore(context, source, preferredName, mime)
     } else {
@@ -153,30 +154,110 @@ object PublicDownloads {
     return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
   }
 
-  fun openTaskFile(context: Context, task: TaskView, mimeHint: String) {
-    val rawPath = task.path
-    val uri =
-        when {
-          rawPath.startsWith("content://") -> Uri.parse(rawPath)
-          else -> {
-            val file = File(rawPath)
-            if (!file.exists()) {
-              Toast.makeText(context, "File not found", Toast.LENGTH_SHORT).show()
-              return
-            }
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-          }
-        }
-    val mime = mimeHint.takeIf { it.isNotBlank() && it != "*/*" } ?: mimeOf(task.fileName ?: task.name)
+  fun resolveMime(fileName: String, mimeHint: String): String {
+    val byExt = mimeOf(fileName)
+    if (byExt != "application/octet-stream") return byExt
+    val cleaned = mimeHint.trim()
+    if (cleaned.isNotBlank() &&
+        cleaned != "*/*" &&
+        !cleaned.equals("application/octet-stream", ignoreCase = true) &&
+        !cleaned.equals("binary/octet-stream", ignoreCase = true)) {
+      return cleaned
+    }
+    return "application/octet-stream"
+  }
+
+  @Suppress("DEPRECATION")
+  private fun resolveReadableDownloadFile(
+      context: Context,
+      mediaUri: Uri,
+      displayName: String,
+  ): File? {
     runCatching {
-          val intent =
-              Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mime)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+          context.contentResolver
+              .query(mediaUri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)
+              ?.use { c ->
+                if (c.moveToFirst()) {
+                  val path = c.getString(0)
+                  if (!path.isNullOrBlank()) {
+                    val f = File(path)
+                    if (f.exists() && f.canRead()) return f
+                  }
+                }
               }
-          context.startActivity(intent)
         }
-        .onFailure { Toast.makeText(context, "No app can open this file", Toast.LENGTH_SHORT).show() }
+    val candidate =
+        File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            displayName,
+        )
+    return candidate.takeIf { it.exists() && it.canRead() }
+  }
+
+  fun openTaskFile(context: Context, task: TaskView, mimeHint: String) {
+    val displayName = task.fileName ?: task.name
+    val rawPath = task.path
+    val targetUri: Uri =
+        if (rawPath.startsWith("content://")) {
+          val mediaUri = Uri.parse(rawPath)
+          val directFile = resolveReadableDownloadFile(context, mediaUri, displayName)
+          if (directFile != null) {
+            runCatching {
+                  FileProvider.getUriForFile(
+                      context, "${context.packageName}.fileprovider", directFile)
+                }
+                .getOrDefault(mediaUri)
+          } else {
+            mediaUri
+          }
+        } else {
+          val file = File(rawPath)
+          if (!file.exists()) {
+            Toast.makeText(context, "File not found: $displayName", Toast.LENGTH_SHORT).show()
+            return
+          }
+          runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+              }
+              .getOrNull()
+              ?: run {
+                Toast.makeText(context, "Cannot share file path", Toast.LENGTH_SHORT).show()
+                return
+              }
+        }
+
+    var mime = resolveMime(displayName, mimeHint)
+    if (mime == "application/octet-stream") {
+      mime =
+          context.contentResolver.getType(targetUri)?.takeIf { it.isNotBlank() } ?: "*/*"
+    }
+
+    val directIntent =
+        Intent(Intent.ACTION_VIEW).apply {
+          setDataAndType(targetUri, mime)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    if (runCatching { context.startActivity(directIntent) }.isSuccess) return
+
+    val chooserIntent =
+        Intent.createChooser(
+                Intent(Intent.ACTION_VIEW).apply {
+                  setDataAndType(targetUri, "*/*")
+                  addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                },
+                "Open $displayName",
+            )
+            .apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+    if (runCatching { context.startActivity(chooserIntent) }.isSuccess) return
+
+    val downloadsIntent =
+        Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    runCatching { context.startActivity(downloadsIntent) }
+        .onFailure {
+          Toast.makeText(context, "No app can open $displayName", Toast.LENGTH_SHORT).show()
+        }
   }
 }
 

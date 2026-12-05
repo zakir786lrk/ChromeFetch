@@ -2,4 +2,5 @@
 <paths>
     <external-path name="downloads" path="Download/" />
     <external-files-path name="staging" path="." />
+    <files-path name="internal_files" path="." />
 </paths>

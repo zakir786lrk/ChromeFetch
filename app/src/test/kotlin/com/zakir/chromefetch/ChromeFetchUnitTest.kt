@@ -42,5 +42,6 @@ class ChromeFetchUnitTest {
     assertEquals("archive.tar" to "gz", PublicDownloads.splitName("archive.tar.gz"))
     assertEquals("README" to "", PublicDownloads.splitName("README"))
     assertEquals("1m 05s", formatEta(65))
+    assertEquals("application/pdf", PublicDownloads.resolveMime("doc.pdf", "application/octet-stream"))
   }
 }
