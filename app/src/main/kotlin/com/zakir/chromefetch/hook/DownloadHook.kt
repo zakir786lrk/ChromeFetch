@@ -3,10 +3,9 @@ package com.zakir.chromefetch.hook
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.webkit.CookieManager
-import android.webkit.WebSettings
 import com.zakir.chromefetch.config.DownloadRequest
 import com.zakir.chromefetch.config.DownloaderRouter
 import java.lang.ref.WeakReference
@@ -314,6 +313,8 @@ object DownloadHook {
 
     val targetUrl = captured.url.ifBlank { captured.originalUrl }
     val launchCtx = currentLaunchContext() ?: ipcCtx
+    XposedApi.log(
+        "Intercepted download '${captured.title}' ($targetUrl, target=${config.target})")
     val request =
         buildRequest(
             ipcCtx,
@@ -322,11 +323,9 @@ object DownloadHook {
             captured.mimeType,
             captured.referrerUrl,
             captured.totalSizeBytes,
-            captured.isOffTheRecord,
         )
-    XposedApi.log(
-        "Intercepted download '${captured.title}' ($targetUrl, target=${config.target})")
     val routed = DownloaderRouter.routeFromHook(launchCtx, ipcCtx, config, request)
+    XposedApi.log("Route result=$routed cancelChrome=${config.cancelChromeDownload}")
     if (!routed || !config.cancelChromeDownload) return false
 
     cancelChromeDownload(
@@ -470,7 +469,7 @@ object DownloadHook {
               fileName = fileName,
               mimeType = mimeType,
               referrer = referrer,
-              userAgent = userAgent.ifBlank { defaultUserAgent(ipcCtx) },
+              userAgent = userAgent.ifBlank { chromeUserAgent(ipcCtx) },
               cookie = cookie,
               totalBytes = -1L,
               sourcePackage = packageName,
@@ -525,23 +524,31 @@ object DownloadHook {
       mimeType: String,
       referrer: String,
       totalBytes: Long,
-      isOffTheRecord: Boolean,
   ): DownloadRequest {
-    val cookie =
-        if (isOffTheRecord) ""
-        else runCatching { CookieManager.getInstance().getCookie(url).orEmpty() }.getOrDefault("")
+    // Do NOT touch android.webkit.CookieManager / WebSettings inside Chrome: initializing Android
+    // System WebView loads libwebviewchromium.so alongside Chrome's libchrome.so and crashes.
     return DownloadRequest(
         url = url,
         fileName = fileName,
         mimeType = mimeType,
         referrer = referrer,
-        userAgent = defaultUserAgent(ctx),
-        cookie = cookie,
+        userAgent = chromeUserAgent(ctx),
+        cookie = "",
         totalBytes = totalBytes,
         sourcePackage = packageName,
     )
   }
 
-  private fun defaultUserAgent(ctx: Context): String =
-      runCatching { WebSettings.getDefaultUserAgent(ctx) }.getOrDefault("")
+  private fun chromeUserAgent(ctx: Context): String {
+    val chromeVer =
+        runCatching {
+              @Suppress("DEPRECATION")
+              ctx.packageManager?.getPackageInfo(packageName, 0)?.versionName
+            }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: "131.0.0.0"
+    return "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; K) " +
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Mobile Safari/537.36"
+  }
 }

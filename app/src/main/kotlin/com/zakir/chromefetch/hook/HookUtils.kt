@@ -48,6 +48,8 @@ class HookParam internal constructor(private val chain: XposedInterface.Chain) {
 
   internal fun hasResult(): Boolean = resultSet
 
+  internal fun proceedOriginal(): Any? = chain.proceed()
+
   internal fun proceedWithArgs(): Any? = chain.proceed(args.toTypedArray())
 }
 
@@ -59,13 +61,13 @@ fun Method.hookBefore(priority: Int = 50, hook: (HookParam) -> Unit): Unhook =
       } catch (thr: Throwable) {
         XposedApi.log("hookBefore error in $name", thr)
       }
-      if (param.hasResult()) param.result else param.proceedWithArgs()
+      if (param.hasResult()) param.result else param.proceedOriginal()
     }
 
 fun Method.hookAfter(priority: Int = 50, hook: (HookParam) -> Unit): Unhook =
     XposedApi.require().hook(this).setPriority(priority).intercept { chain ->
       val param = HookParam(chain)
-      param.result = chain.proceed(param.args.toTypedArray())
+      param.result = chain.proceed()
       try {
         hook(param)
       } catch (thr: Throwable) {
@@ -77,7 +79,7 @@ fun Method.hookAfter(priority: Int = 50, hook: (HookParam) -> Unit): Unhook =
 fun Constructor<*>.hookAfter(priority: Int = 50, hook: (HookParam) -> Unit): Unhook =
     XposedApi.require().hook(this).setPriority(priority).intercept { chain ->
       val param = HookParam(chain)
-      chain.proceed(param.args.toTypedArray())
+      chain.proceed()
       try {
         hook(param)
       } catch (thr: Throwable) {

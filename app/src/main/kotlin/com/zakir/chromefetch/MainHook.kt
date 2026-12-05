@@ -13,21 +13,28 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 
 class MainHook : XposedModule() {
 
+  @Volatile private var isMainProcess = true
+
   override fun onModuleLoaded(param: ModuleLoadedParam) {
     XposedApi.install(this)
-    XposedApi.log("Loaded module in process ${param.processName}")
+    isMainProcess = !param.processName.contains(':')
+    if (isMainProcess) {
+      XposedApi.log("Loaded module in main process ${param.processName}")
+    }
   }
 
   override fun onPackageReady(param: PackageReadyParam) {
-    if (param.packageName == DownloaderRouter.MODULE_PACKAGE) return
+    if (!isMainProcess) return
+    if (param.packageName == DownloaderRouter.MODULE_PACKAGE ||
+        param.packageName == "com.google.android.webview") {
+      return
+    }
     val pkgLoader = param.classLoader
     XposedApi.log("Package ready: ${param.packageName}")
 
-    // Install bridge hooks immediately if already visible in package classloader.
     DownloadHook.init(pkgLoader, pkgLoader, null, param.packageName)
 
     if (!hookWindowAndroid(pkgLoader, pkgLoader, param.packageName)) {
-      // Fallback for split-APK browsers whose classes load after Application.attach().
       runCatching {
         val attach =
             Application::class.java.getDeclaredMethod("attach", Context::class.java).apply {
