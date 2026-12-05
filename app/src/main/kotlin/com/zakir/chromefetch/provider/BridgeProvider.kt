@@ -17,7 +17,14 @@ class BridgeProvider : ContentProvider() {
     val ctx = context ?: return null
     return when (method) {
       "ping" -> Bundle().apply { putBoolean("ok", true) }
-      "getConfig" -> FetchConfig.load(ctx).toBundle()
+      "warmup" -> {
+        TugRuntime.ensureInitialized(ctx)
+        Bundle().apply { putBoolean("ok", true) }
+      }
+      "getConfig" -> {
+        TugRuntime.ensureInitialized(ctx)
+        FetchConfig.load(ctx).toBundle()
+      }
       "enqueueDownload" -> {
         val request = DownloadRequest.fromBundle(extras)
         val threads = extras?.getInt("threads", FetchConfig.load(ctx).threads) ?: 8

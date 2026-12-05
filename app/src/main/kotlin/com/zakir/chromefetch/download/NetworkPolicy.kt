@@ -57,9 +57,9 @@ class NetworkPolicyController(
   private fun currentSnapshot(): NetworkSnapshot {
     val active = cm?.activeNetwork ?: return NetworkSnapshot(online = false, wifi = false)
     val caps = cm.getNetworkCapabilities(active) ?: return NetworkSnapshot(online = false, wifi = false)
-    val online =
-        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    // Do not gate on NET_CAPABILITY_VALIDATED: VPNs, Private DNS, and cellular transitions can
+    // briefly lag validation and falsely pause newly queued downloads.
+    val online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     val wifi =
         caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)

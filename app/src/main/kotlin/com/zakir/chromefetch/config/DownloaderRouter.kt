@@ -16,6 +16,10 @@ object DownloaderRouter {
   const val AUTHORITY = "content://$MODULE_PACKAGE.bridge"
   private const val QUICK_PICK_ACTIVITY = "$MODULE_PACKAGE.ui.QuickPickActivity"
 
+  fun warmup(context: Context) {
+    runCatching { context.contentResolver.call(Uri.parse(AUTHORITY), "warmup", null, null) }
+  }
+
   fun fetchConfig(context: Context): FetchConfig =
       runCatching {
             val res =

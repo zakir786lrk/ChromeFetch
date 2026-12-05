@@ -18,6 +18,7 @@ import java.io.File
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,6 +50,7 @@ object TugRuntime {
       )
 
   @Volatile private var initialized = false
+  @Volatile private var bootstrapJob: Job? = null
   @Volatile private lateinit var appContext: Context
   @Volatile private lateinit var headerStore: ChromeHeaderStore
   @Volatile private lateinit var taskManager: TaskManager
@@ -124,10 +126,11 @@ object TugRuntime {
         }
       }
 
-      scope.launch {
-        manager.bootstrap()
-        withContext(Dispatchers.IO) { runCatching { OrphanFiles.clean(dir, manager.list()) } }
-      }
+      bootstrapJob =
+          scope.launch {
+            manager.bootstrap()
+            withContext(Dispatchers.IO) { runCatching { OrphanFiles.clean(dir, manager.list()) } }
+          }
 
       initialized = true
     }
@@ -135,8 +138,11 @@ object TugRuntime {
 
   fun enqueue(context: Context, request: DownloadRequest, threads: Int) {
     ensureInitialized(context)
-    headerStore.save(request)
+    // Start foreground service before inserting the task: if Android 12+ background FGS rules
+    // deny startForegroundService() from BridgeProvider, throwing here lets DownloaderRouter fall
+    // back cleanly to QuickPickActivity in foreground instead of leaving a stranded task.
     DownloadService.start(context)
+    headerStore.save(request)
     val safeName =
         request.fileName
             .replace('/', '_')
@@ -144,6 +150,7 @@ object TugRuntime {
             .trim()
             .takeIf { it.isNotBlank() }
     scope.launch {
+      bootstrapJob?.join()
       taskManager.add(
           NewTask(
               url = request.url,
@@ -157,23 +164,35 @@ object TugRuntime {
 
   fun pause(context: Context, id: Long) {
     ensureInitialized(context)
-    scope.launch { taskManager.pause(id) }
+    scope.launch {
+      bootstrapJob?.join()
+      taskManager.pause(id)
+    }
   }
 
   fun resume(context: Context, id: Long) {
     ensureInitialized(context)
-    DownloadService.start(context)
-    scope.launch { taskManager.resume(id) }
+    runCatching { DownloadService.start(context) }
+    scope.launch {
+      bootstrapJob?.join()
+      taskManager.resume(id)
+    }
   }
 
   fun remove(context: Context, id: Long, deleteFiles: Boolean = true) {
     ensureInitialized(context)
-    scope.launch { taskManager.remove(id, deleteFiles) }
+    scope.launch {
+      bootstrapJob?.join()
+      taskManager.remove(id, deleteFiles)
+    }
   }
 
   fun pauseAll(context: Context) {
     ensureInitialized(context)
-    scope.launch { taskManager.pauseAll() }
+    scope.launch {
+      bootstrapJob?.join()
+      taskManager.pauseAll()
+    }
   }
 
   fun applyConfig(context: Context, config: FetchConfig) {

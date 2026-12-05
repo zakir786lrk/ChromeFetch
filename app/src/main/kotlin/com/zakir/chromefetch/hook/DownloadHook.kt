@@ -40,6 +40,7 @@ object DownloadHook {
   @Volatile private var appContext: Context? = null
   @Volatile private var activityContext: WeakReference<Activity>? = null
   @Volatile private var packageName: String = ""
+  @Volatile private var warmedUp = false
 
   private val capturedItems = Collections.synchronizedMap(WeakHashMap<Any, CapturedItem>())
   private val seenKeys = Collections.synchronizedSet(LinkedHashSet<String>())
@@ -47,9 +48,14 @@ object DownloadHook {
   fun updateContext(ctx: Context?, pkg: String) {
     if (packageName.isEmpty()) packageName = pkg
     if (ctx == null) return
-    appContext = ctx.applicationContext ?: ctx
+    val appCtx = ctx.applicationContext ?: ctx
+    appContext = appCtx
     if (ctx is Activity) {
       activityContext = WeakReference(ctx)
+    }
+    if (!warmedUp) {
+      warmedUp = true
+      Thread { DownloaderRouter.warmup(appCtx) }.apply { isDaemon = true }.start()
     }
   }
 

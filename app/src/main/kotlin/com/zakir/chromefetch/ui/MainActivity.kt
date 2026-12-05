@@ -4,9 +4,13 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -428,6 +432,43 @@ private fun TargetsAndRulesTab(
                 checked = config.cancelChromeDownload,
                 onCheckedChange = { onConfigChange(config.copy(cancelChromeDownload = it)) },
             )
+          }
+          val ignoringBattery =
+              remember(refreshTick) {
+                context
+                    .getSystemService(PowerManager::class.java)
+                    ?.isIgnoringBatteryOptimizations(context.packageName) == true
+              }
+          HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text("Background readiness", style = MaterialTheme.typography.titleSmall)
+              Text(
+                  if (ignoringBattery) "Unrestricted background allowed"
+                  else "Battery optimization can pause Chrome handoffs",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            TextButton(
+                onClick = {
+                  val intent =
+                      if (!ignoringBattery) {
+                        Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:${context.packageName}"),
+                        )
+                      } else {
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                          data = Uri.parse("package:${context.packageName}")
+                        }
+                      }
+                  runCatching { context.startActivity(intent) }
+                  refreshTick++
+                },
+            ) {
+              Text(if (ignoringBattery) "Settings" else "Allow")
+            }
           }
         }
       }
