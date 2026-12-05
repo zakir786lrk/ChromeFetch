@@ -20,42 +20,49 @@ object DownloaderRouter {
                 context.contentResolver.call(Uri.parse(AUTHORITY), "getConfig", null, null)
             FetchConfig.fromBundle(res)
           }
+          .onFailure { XposedApi.log("fetchConfig BridgeProvider call failed", it) }
           .getOrDefault(FetchConfig())
 
   /**
    * Routes an intercepted download either to the built-in multi-thread engine, the quick picker, or
    * a configured external downloader app. Returns true if routing succeeded.
    */
-  fun routeFromHook(context: Context, config: FetchConfig, request: DownloadRequest): Boolean {
+  fun routeFromHook(
+      launchContext: Context,
+      ipcContext: Context,
+      config: FetchConfig,
+      request: DownloadRequest,
+  ): Boolean {
     return when (config.target) {
       FetchConfig.TARGET_BUILTIN -> {
         val bundle =
             request.toBundle().apply { putInt("threads", config.threads) }
         val ok =
             runCatching {
-                  context.contentResolver
+                  ipcContext.contentResolver
                       .call(Uri.parse(AUTHORITY), "enqueueDownload", null, bundle)
                       ?.getBoolean("ok", false) == true
                 }
+                .onFailure { XposedApi.log("enqueueDownload BridgeProvider call failed", it) }
                 .getOrDefault(false)
         if (!ok) {
           // Fallback: launch QuickPickActivity with auto-enqueue so foreground activity context
           // starts the service even on strict background-FGS OEM ROMs.
-          launchQuickPick(context, request, autoBuiltin = true, threads = config.threads)
+          launchQuickPick(launchContext, request, autoBuiltin = true, threads = config.threads)
         } else {
           true
         }
       }
       FetchConfig.TARGET_ASK -> {
-        launchQuickPick(context, request, autoBuiltin = false, threads = config.threads)
+        launchQuickPick(launchContext, request, autoBuiltin = false, threads = config.threads)
       }
       FetchConfig.TARGET_CHOOSER -> {
-        launchExternalChooser(context, request)
+        launchExternalChooser(launchContext, request)
       }
       else -> {
         val pkg = FetchConfig.packageFromTarget(config.target)
-        if (pkg != null) launchExternalPackage(context, pkg, request)
-        else launchExternalChooser(context, request)
+        if (pkg != null) launchExternalPackage(launchContext, pkg, request)
+        else launchExternalChooser(launchContext, request)
       }
     }
   }

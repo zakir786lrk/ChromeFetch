@@ -1,6 +1,8 @@
 package com.zakir.chromefetch.hook
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
@@ -26,32 +28,56 @@ private data class CapturedItem(
     val url: String,
     val originalUrl: String,
     val isOffTheRecord: Boolean,
+    val otrProfileId: String,
     val referrerUrl: String,
     val state: Int,
 )
 
 object DownloadHook {
 
-  @Volatile var isInit = false
-  @Volatile private var appContext: WeakReference<Context>? = null
+  @Volatile private var itemBridgeHooked = false
+  @Volatile private var aggregatorHooked = false
+  @Volatile private var controllerHooked = false
+  @Volatile private var appContext: Context? = null
+  @Volatile private var activityContext: WeakReference<Activity>? = null
   @Volatile private var packageName: String = ""
 
   private val capturedItems = Collections.synchronizedMap(WeakHashMap<Any, CapturedItem>())
   private val seenKeys = Collections.synchronizedSet(LinkedHashSet<String>())
 
-  fun updateContext(ctx: Context, pkg: String) {
-    appContext = WeakReference(ctx)
+  fun updateContext(ctx: Context?, pkg: String) {
     if (packageName.isEmpty()) packageName = pkg
+    if (ctx == null) return
+    appContext = ctx.applicationContext ?: ctx
+    if (ctx is Activity) {
+      activityContext = WeakReference(ctx)
+    }
   }
 
-  fun init(classLoader: ClassLoader, ctx: Context, pkg: String) {
+  fun init(primaryLoader: ClassLoader, fallbackLoader: ClassLoader, ctx: Context?, pkg: String) {
     updateContext(ctx, pkg)
-    if (isInit) return
-    isInit = true
+    if (!itemBridgeHooked) {
+      itemBridgeHooked = hookOfflineItemBridge(primaryLoader, fallbackLoader)
+    }
+    if (!aggregatorHooked) {
+      aggregatorHooked = hookOfflineContentAggregatorBridge(primaryLoader, fallbackLoader)
+    }
+    if (!controllerHooked) {
+      controllerHooked = hookLegacyDownloadController(primaryLoader, fallbackLoader)
+    }
+  }
 
-    hookOfflineItemBridge(classLoader)
-    hookOfflineContentAggregatorBridge(classLoader)
-    hookLegacyDownloadController(classLoader)
+  private fun loadChromeClass(
+      primaryLoader: ClassLoader,
+      fallbackLoader: ClassLoader,
+      name: String,
+  ): Class<*>? =
+      runCatching { primaryLoader.loadClass(name) }.getOrNull()
+          ?: runCatching { fallbackLoader.loadClass(name) }.getOrNull()
+
+  private fun currentLaunchContext(): Context? {
+    val act = activityContext?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+    return act ?: appContext
   }
 
   private fun parseGurl(gurl: Any?): String {
@@ -74,26 +100,29 @@ object DownloadHook {
     return runCatching { specField?.get(gurl) as? String }.getOrNull().orEmpty()
   }
 
-  private fun hookOfflineItemBridge(classLoader: ClassLoader) {
+  private fun hookOfflineItemBridge(
+      primaryLoader: ClassLoader,
+      fallbackLoader: ClassLoader,
+  ): Boolean {
     val bridgeClass =
-        runCatching {
-              classLoader.loadClass(
-                  "org.chromium.components.offline_items_collection.bridges.OfflineItemBridge")
-            }
-            .getOrNull()
-            ?: return
+        loadChromeClass(
+            primaryLoader,
+            fallbackLoader,
+            "org.chromium.components.offline_items_collection.bridges.OfflineItemBridge",
+        )
+            ?: return false
 
     val factory =
         findMethodOrNull(bridgeClass) {
           name == "createOfflineItemAndMaybeAddToList" && Modifier.isStatic(modifiers)
         }
-            ?: return
+            ?: return false
 
-    val gurlClass = runCatching { classLoader.loadClass("org.chromium.url.GURL") }.getOrNull()
+    val gurlClass = loadChromeClass(primaryLoader, fallbackLoader, "org.chromium.url.GURL")
     val paramTypes = factory.parameterTypes
 
-    // Locate parameter offsets dynamically so trailing field additions across Chrome releases do not
-    // shift indexes.
+    // Locate parameter offsets relative to GURL parameters so Chrome versions with shifted leading
+    // or trailing fields keep resolving accurately.
     val gurlIndexes = paramTypes.indices.filter { gurlClass != null && paramTypes[it] == gurlClass }
     val urlIdx = gurlIndexes.getOrNull(0) ?: -1
     val origUrlIdx = gurlIndexes.getOrNull(1) ?: -1
@@ -104,9 +133,18 @@ object DownloadHook {
     val transientIdx = boolIndexes.getOrNull(0) ?: -1
     val suggestedIdx = boolIndexes.getOrNull(1) ?: -1
     val otrIdx =
-        if (origUrlIdx >= 0 && origUrlIdx + 1 < paramTypes.size &&
+        if (origUrlIdx >= 0 &&
+            origUrlIdx + 1 < paramTypes.size &&
             paramTypes[origUrlIdx + 1] == Boolean::class.java) {
           origUrlIdx + 1
+        } else {
+          -1
+        }
+    val otrProfileIdx =
+        if (origUrlIdx >= 0 &&
+            origUrlIdx + 2 < paramTypes.size &&
+            paramTypes[origUrlIdx + 2] == String::class.java) {
+          origUrlIdx + 2
         } else {
           -1
         }
@@ -137,6 +175,8 @@ object DownloadHook {
       val url = if (urlIdx >= 0) parseGurl(args.getOrNull(urlIdx)) else ""
       val origUrl = if (origUrlIdx >= 0) parseGurl(args.getOrNull(origUrlIdx)) else ""
       val isOtr = if (otrIdx >= 0) (args.getOrNull(otrIdx) as? Boolean ?: false) else false
+      val otrProfileId =
+          if (otrProfileIdx >= 0) (args.getOrNull(otrProfileIdx) as? String ?: "") else ""
       val referrer = if (referrerIdx >= 0) parseGurl(args.getOrNull(referrerIdx)) else ""
       val state = if (stateIdx >= 0) (args.getOrNull(stateIdx) as? Int ?: 0) else 0
 
@@ -153,27 +193,33 @@ object DownloadHook {
               url = url,
               originalUrl = origUrl,
               isOffTheRecord = isOtr,
+              otrProfileId = otrProfileId,
               referrerUrl = referrer,
               state = state,
           )
     }
-    XposedApi.log("Hooked OfflineItemBridge")
+    XposedApi.log("Hooked OfflineItemBridge in $packageName")
+    return true
   }
 
-  private fun hookOfflineContentAggregatorBridge(classLoader: ClassLoader) {
+  private fun hookOfflineContentAggregatorBridge(
+      primaryLoader: ClassLoader,
+      fallbackLoader: ClassLoader,
+  ): Boolean {
     val bridgeClass =
-        runCatching {
-              classLoader.loadClass(
-                  "org.chromium.components.offline_items_collection.OfflineContentAggregatorBridge")
-            }
-            .getOrNull()
-            ?: return
+        loadChromeClass(
+            primaryLoader,
+            fallbackLoader,
+            "org.chromium.components.offline_items_collection.OfflineContentAggregatorBridge",
+        )
+            ?: return false
 
     val contentIdClass =
-        runCatching {
-              classLoader.loadClass("org.chromium.components.offline_items_collection.ContentId")
-            }
-            .getOrNull()
+        loadChromeClass(
+            primaryLoader,
+            fallbackLoader,
+            "org.chromium.components.offline_items_collection.ContentId",
+        )
     val contentIdCtor: Constructor<*>? =
         contentIdClass?.declaredConstructors?.firstOrNull {
           it.parameterTypes.size == 2 &&
@@ -181,98 +227,229 @@ object DownloadHook {
               it.parameterTypes[1] == String::class.java
         }?.also { it.isAccessible = true }
 
-    // Locate removeItem(ContentId) and cancelDownload(ContentId) — declaration order in
-    // OfflineContentAggregatorBridge is removeItem (0), cancelDownload (1), pauseDownload (2)...
-    val contentIdMethods: List<Method> =
+    // Match cancel/remove only by explicit unobfuscated names to avoid calling pauseDownload under
+    // R8; unobfuscated ACTION_DOWNLOAD_CANCEL broadcast guarantees cancellation regardless of R8.
+    val removeMethod: Method? =
         if (contentIdClass != null) {
-          bridgeClass.declaredMethods
-              .filter {
-                !Modifier.isStatic(it.modifiers) &&
-                    it.returnType == Void.TYPE &&
-                    it.parameterTypes.size == 1 &&
-                    it.parameterTypes[0] == contentIdClass
-              }
-              .onEach { it.isAccessible = true }
-        } else {
-          emptyList()
-        }
+          findMethodOrNull(bridgeClass) {
+            name == "removeItem" &&
+                parameterTypes.size == 1 &&
+                parameterTypes[0] == contentIdClass
+          }
+        } else null
+    val cancelMethod: Method? =
+        if (contentIdClass != null) {
+          findMethodOrNull(bridgeClass) {
+            name == "cancelDownload" &&
+                parameterTypes.size == 1 &&
+                parameterTypes[0] == contentIdClass
+          }
+        } else null
 
-    val removeMethod =
-        contentIdMethods.firstOrNull { it.name == "removeItem" }
-            ?: contentIdMethods.filter { r8Rank(it.name) != Int.MAX_VALUE }
-                .sortedBy { r8Rank(it.name) }
-                .getOrNull(0)
-    val cancelMethod =
-        contentIdMethods.firstOrNull { it.name == "cancelDownload" }
-            ?: contentIdMethods.filter { r8Rank(it.name) != Int.MAX_VALUE }
-                .sortedBy { r8Rank(it.name) }
-                .getOrNull(1)
+    var anyHooked = false
+
+    // Active Chrome downloads enter Java via DownloadOfflineContentProvider -> onItemUpdated().
+    val onItemUpdated =
+        findMethodOrNull(bridgeClass) {
+          name == "onItemUpdated" && parameterTypes.size == 2
+        }
+    if (onItemUpdated != null) {
+      onItemUpdated.hookBefore { param ->
+        val item = param.args.getOrNull(0) ?: return@hookBefore
+        val bridge = param.thisObjectOrNull ?: return@hookBefore
+        if (processOfflineItem(bridge, item, contentIdCtor, cancelMethod, removeMethod)) {
+          param.result = null
+        }
+      }
+      anyHooked = true
+      XposedApi.log("Hooked OfflineContentAggregatorBridge.onItemUpdated in $packageName")
+    }
 
     val onItemsAdded =
         findMethodOrNull(bridgeClass) {
           name == "onItemsAdded" && parameterTypes.size == 1
         }
-            ?: return
-
-    onItemsAdded.hookBefore { param ->
-      @Suppress("UNCHECKED_CAST")
-      val items = param.args.getOrNull(0) as? MutableList<Any?> ?: return@hookBefore
-      if (items.isEmpty()) return@hookBefore
-
-      val ctx = appContext?.get() ?: return@hookBefore
-      val config = DownloaderRouter.fetchConfig(ctx)
-      if (!config.enabled) return@hookBefore
-
-      val bridge = param.thisObjectOrNull ?: return@hookBefore
-      val iterator = items.iterator()
-      while (iterator.hasNext()) {
-        val item = iterator.next() ?: continue
-        val captured = capturedItems[item] ?: continue
-        if (!shouldIntercept(captured, config.minSizeMb)) continue
-
-        val key = "${captured.nameSpace}:${captured.id}"
-        if (!markSeen(key)) continue
-
-        val targetUrl = captured.url.ifBlank { captured.originalUrl }
-        val request = buildRequest(ctx, targetUrl, captured.title, captured.mimeType, captured.referrerUrl, captured.totalSizeBytes, captured.isOffTheRecord)
-        val routed = DownloaderRouter.routeFromHook(ctx, config, request)
-        if (routed && config.cancelChromeDownload) {
-          iterator.remove()
-          if (contentIdCtor != null) {
-            val cid = runCatching { contentIdCtor.newInstance(captured.nameSpace, captured.id) }.getOrNull()
-            if (cid != null) {
-              Handler(Looper.getMainLooper()).post {
-                runCatching { cancelMethod?.invoke(bridge, cid) }
-                runCatching { removeMethod?.invoke(bridge, cid) }
-              }
-            }
+    if (onItemsAdded != null) {
+      onItemsAdded.hookBefore { param ->
+        @Suppress("UNCHECKED_CAST")
+        val items = param.args.getOrNull(0) as? MutableList<Any?> ?: return@hookBefore
+        if (items.isEmpty()) return@hookBefore
+        val bridge = param.thisObjectOrNull ?: return@hookBefore
+        val iterator = items.iterator()
+        while (iterator.hasNext()) {
+          val item = iterator.next() ?: continue
+          if (processOfflineItem(bridge, item, contentIdCtor, cancelMethod, removeMethod)) {
+            iterator.remove()
           }
         }
+        if (items.isEmpty()) {
+          param.result = null
+        }
       }
-      if (items.isEmpty()) {
-        param.result = null
-      }
+      anyHooked = true
+      XposedApi.log("Hooked OfflineContentAggregatorBridge.onItemsAdded in $packageName")
     }
-    XposedApi.log("Hooked OfflineContentAggregatorBridge")
+
+    return anyHooked
   }
 
-  private fun hookLegacyDownloadController(classLoader: ClassLoader) {
+  private fun processOfflineItem(
+      bridge: Any,
+      item: Any,
+      contentIdCtor: Constructor<*>?,
+      cancelMethod: Method?,
+      removeMethod: Method?,
+  ): Boolean {
+    val captured = capturedItems[item] ?: extractItemFallback(item) ?: return false
+    val ipcCtx = appContext ?: activityContext?.get() ?: return false
+    val config = DownloaderRouter.fetchConfig(ipcCtx)
+    if (!config.enabled) return false
+    if (!shouldIntercept(captured, config.minSizeMb)) return false
+
+    val key = "${captured.nameSpace}:${captured.id}"
+    if (!markSeen(key)) {
+      // Suppress subsequent updates for a download we already handed off and cancelled.
+      return config.cancelChromeDownload
+    }
+
+    val targetUrl = captured.url.ifBlank { captured.originalUrl }
+    val launchCtx = currentLaunchContext() ?: ipcCtx
+    val request =
+        buildRequest(
+            ipcCtx,
+            targetUrl,
+            captured.title,
+            captured.mimeType,
+            captured.referrerUrl,
+            captured.totalSizeBytes,
+            captured.isOffTheRecord,
+        )
+    XposedApi.log(
+        "Intercepted download '${captured.title}' ($targetUrl, target=${config.target})")
+    val routed = DownloaderRouter.routeFromHook(launchCtx, ipcCtx, config, request)
+    if (!routed || !config.cancelChromeDownload) return false
+
+    cancelChromeDownload(
+        ipcCtx, bridge, captured, contentIdCtor, cancelMethod, removeMethod)
+    return true
+  }
+
+  private fun cancelChromeDownload(
+      ctx: Context,
+      bridge: Any,
+      captured: CapturedItem,
+      contentIdCtor: Constructor<*>?,
+      cancelMethod: Method?,
+      removeMethod: Method?,
+  ) {
+    Handler(Looper.getMainLooper()).post {
+      if (contentIdCtor != null && (cancelMethod != null || removeMethod != null)) {
+        val cid =
+            runCatching { contentIdCtor.newInstance(captured.nameSpace, captured.id) }.getOrNull()
+        if (cid != null) {
+          runCatching { cancelMethod?.invoke(bridge, cid) }
+          runCatching { removeMethod?.invoke(bridge, cid) }
+        }
+      }
+      // Dispatch Chrome's own unobfuscated notification-cancel service intent as universal cancel.
+      runCatching {
+            val cancelIntent =
+                Intent("org.chromium.chrome.browser.download.DOWNLOAD_CANCEL").apply {
+                  setClassName(
+                      packageName,
+                      "org.chromium.chrome.browser.download.DownloadBroadcastManager",
+                  )
+                  putExtra(
+                      "org.chromium.chrome.browser.download.DownloadContentId_Namespace",
+                      captured.nameSpace,
+                  )
+                  putExtra("org.chromium.chrome.browser.download.DownloadContentId_Id", captured.id)
+                  putExtra(
+                      "org.chromium.chrome.browser.download.IS_OFF_THE_RECORD",
+                      captured.isOffTheRecord,
+                  )
+                  if (captured.otrProfileId.isNotBlank()) {
+                    putExtra(
+                        "org.chromium.chrome.browser.download.OTR_PROFILE_ID",
+                        captured.otrProfileId,
+                    )
+                  }
+                }
+            ctx.startService(cancelIntent)
+          }
+          .onFailure { XposedApi.log("DownloadBroadcastManager cancel skipped", it) }
+    }
+  }
+
+  private fun extractItemFallback(item: Any): CapturedItem? {
+    val cls = item::class.java
+    val fields = cls.declaredFields.onEach { it.isAccessible = true }
+    val title = fields.firstOrNull { it.name == "title" }?.get(item) as? String ?: return null
+    val urlObj = fields.firstOrNull { it.name == "url" }?.get(item) ?: return null
+    val origObj = fields.firstOrNull { it.name == "originalUrl" }?.get(item)
+    val refObj = fields.firstOrNull { it.name == "referrerUrl" }?.get(item)
+    val idObj = fields.firstOrNull { it.name == "id" }?.get(item)
+    val ns =
+        idObj?.let { obj ->
+          obj::class.java.declaredFields.onEach { it.isAccessible = true }
+              .firstOrNull { it.name == "namespace" }
+              ?.get(obj) as? String
+        }
+            .orEmpty()
+    val itemId =
+        idObj?.let { obj ->
+          obj::class.java.declaredFields.onEach { it.isAccessible = true }
+              .firstOrNull { it.name == "id" }
+              ?.get(obj) as? String
+        }
+            .orEmpty()
+    val filter = fields.firstOrNull { it.name == "filter" }?.getInt(item) ?: 5
+    val state = fields.firstOrNull { it.name == "state" }?.getInt(item) ?: 0
+    val size = fields.firstOrNull { it.name == "totalSizeBytes" }?.getLong(item) ?: -1L
+    val isTransient = fields.firstOrNull { it.name == "isTransient" }?.getBoolean(item) ?: false
+    val isSuggested = fields.firstOrNull { it.name == "isSuggested" }?.getBoolean(item) ?: false
+    val isOtr = fields.firstOrNull { it.name == "isOffTheRecord" }?.getBoolean(item) ?: false
+    val otrProfileId = fields.firstOrNull { it.name == "otrProfileId" }?.get(item) as? String ?: ""
+    val mimeType = fields.firstOrNull { it.name == "mimeType" }?.get(item) as? String ?: ""
+    return CapturedItem(
+        nameSpace = ns,
+        id = itemId,
+        title = title,
+        filter = filter,
+        isTransient = isTransient,
+        isSuggested = isSuggested,
+        totalSizeBytes = size,
+        mimeType = mimeType,
+        url = parseGurl(urlObj),
+        originalUrl = parseGurl(origObj),
+        isOffTheRecord = isOtr,
+        otrProfileId = otrProfileId,
+        referrerUrl = parseGurl(refObj),
+        state = state,
+    )
+  }
+
+  private fun hookLegacyDownloadController(
+      primaryLoader: ClassLoader,
+      fallbackLoader: ClassLoader,
+  ): Boolean {
     val controllerClass =
-        runCatching {
-              classLoader.loadClass("org.chromium.chrome.browser.download.DownloadController")
-            }
-            .getOrNull()
-            ?: return
+        loadChromeClass(
+            primaryLoader,
+            fallbackLoader,
+            "org.chromium.chrome.browser.download.DownloadController",
+        )
+            ?: return false
 
     val enqueue =
         findMethodOrNull(controllerClass) {
           name == "enqueueAndroidDownloadManagerRequest" && Modifier.isStatic(modifiers)
         }
-            ?: return
+            ?: return false
 
     enqueue.hookBefore { param ->
-      val ctx = appContext?.get() ?: return@hookBefore
-      val config = DownloaderRouter.fetchConfig(ctx)
+      val ipcCtx = appContext ?: activityContext?.get() ?: return@hookBefore
+      val config = DownloaderRouter.fetchConfig(ipcCtx)
       if (!config.enabled) return@hookBefore
 
       val args = param.args
@@ -293,16 +470,19 @@ object DownloadHook {
               fileName = fileName,
               mimeType = mimeType,
               referrer = referrer,
-              userAgent = userAgent.ifBlank { defaultUserAgent(ctx) },
+              userAgent = userAgent.ifBlank { defaultUserAgent(ipcCtx) },
               cookie = cookie,
               totalBytes = -1L,
               sourcePackage = packageName,
           )
-      if (DownloaderRouter.routeFromHook(ctx, config, request) && config.cancelChromeDownload) {
+      val launchCtx = currentLaunchContext() ?: ipcCtx
+      if (DownloaderRouter.routeFromHook(launchCtx, ipcCtx, config, request) &&
+          config.cancelChromeDownload) {
         param.result = null
       }
     }
-    XposedApi.log("Hooked DownloadController.enqueueAndroidDownloadManagerRequest")
+    XposedApi.log("Hooked DownloadController.enqueueAndroidDownloadManagerRequest in $packageName")
+    return true
   }
 
   private fun shouldIntercept(item: CapturedItem, minSizeMb: Int): Boolean {
