@@ -14,20 +14,49 @@ import com.zakir.chromefetch.hook.XposedApi
 object DownloaderRouter {
   const val MODULE_PACKAGE = "com.zakir.chromefetch"
   const val AUTHORITY = "content://$MODULE_PACKAGE.bridge"
+  const val MDM_PACKAGE = "com.misterdownloadmanager.android"
+  private const val MDM_DOWNLOAD_ALIAS_SUFFIX = ".DownloadLink"
   private const val QUICK_PICK_ACTIVITY = "$MODULE_PACKAGE.ui.QuickPickActivity"
 
+  @Volatile private var cachedConfig: FetchConfig? = null
+
+  internal fun isMdmPackage(packageName: String): Boolean =
+      packageName == MDM_PACKAGE || packageName == "$MDM_PACKAGE.debug"
+
+  internal fun resolveMdmMimeType(rawMime: String): String = rawMime.trim().ifBlank { "*/*" }
+
   fun warmup(context: Context) {
-    runCatching { context.contentResolver.call(Uri.parse(AUTHORITY), "warmup", null, null) }
+    runCatching {
+          val res = context.contentResolver.call(Uri.parse(AUTHORITY), "warmup", null, null)
+          if (res != null) {
+            cachedConfig = FetchConfig.fromBundle(res)
+          }
+        }
+        .onFailure { XposedApi.log("warmup BridgeProvider call failed", it) }
   }
 
-  fun fetchConfig(context: Context): FetchConfig =
-      runCatching {
-            val res =
-                context.contentResolver.call(Uri.parse(AUTHORITY), "getConfig", null, null)
-            FetchConfig.fromBundle(res)
-          }
-          .onFailure { XposedApi.log("fetchConfig BridgeProvider call failed", it) }
-          .getOrDefault(FetchConfig())
+  /**
+   * Fetches the active routing config from BridgeProvider, caching the last good value in memory.
+   * Never silently falls back to the built-in Tug engine on IPC failure.
+   */
+  fun fetchConfig(context: Context): FetchConfig? {
+    val res =
+        runCatching {
+              context.contentResolver.call(Uri.parse(AUTHORITY), "getConfig", null, null)
+            }
+            .onFailure { XposedApi.log("fetchConfig BridgeProvider call failed", it) }
+            .getOrNull()
+    if (res != null) {
+      val loaded = FetchConfig.fromBundle(res)
+      cachedConfig = loaded
+      return loaded
+    }
+    val fallback = cachedConfig
+    if (fallback != null) {
+      XposedApi.log("fetchConfig unavailable; reusing cached target=${fallback.target}")
+    }
+    return fallback
+  }
 
   /**
    * Routes an intercepted download either to the built-in multi-thread engine, the quick picker, or
@@ -133,6 +162,9 @@ object DownloaderRouter {
       packageName: String,
       request: DownloadRequest,
   ): Boolean {
+    if (isMdmPackage(packageName)) {
+      return launchMdm(context, packageName, request)
+    }
     try {
       val intent = buildExternalIntent(request).apply { setPackage(packageName) }
       if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -151,12 +183,47 @@ object DownloaderRouter {
         true
       } catch (err: Throwable) {
         XposedApi.log("Failed to open downloader $packageName", firstErr)
-        Toast.makeText(
-                context,
-                "ChromeFetch: failed to open $packageName",
-                Toast.LENGTH_SHORT,
-            )
-            .show()
+        showToast(context, "ChromeFetch: failed to open $packageName")
+        false
+      }
+    }
+  }
+
+  /**
+   * Routes directly to MDM's `.DownloadLink` activity-alias with a non-null MIME type so MDM
+   * hands the URL to its downloader (`nativeLinks`) instead of its built-in WebView browser.
+   * Falls back to `ACTION_SEND` (`text/plain`), which MDM also sends straight to `nativeLinks`.
+   */
+  private fun launchMdm(
+      context: Context,
+      packageName: String,
+      request: DownloadRequest,
+  ): Boolean {
+    try {
+      val intent =
+          Intent(Intent.ACTION_VIEW).apply {
+            component = ComponentName(packageName, "$MDM_PACKAGE$MDM_DOWNLOAD_ALIAS_SUFFIX")
+            setDataAndType(Uri.parse(request.url), resolveMdmMimeType(request.mimeType))
+            addDownloaderExtras(this, request)
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+      context.startActivity(intent)
+      return true
+    } catch (firstErr: Throwable) {
+      return try {
+        val sendFallback =
+            Intent(Intent.ACTION_SEND).apply {
+              setPackage(packageName)
+              type = "text/plain"
+              putExtra(Intent.EXTRA_TEXT, request.url)
+              addDownloaderExtras(this, request)
+              if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        context.startActivity(sendFallback)
+        true
+      } catch (err: Throwable) {
+        XposedApi.log("Failed to open MDM ($packageName)", firstErr)
+        showToast(context, "ChromeFetch: failed to open $packageName")
         false
       }
     }

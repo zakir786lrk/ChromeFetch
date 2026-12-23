@@ -16,6 +16,7 @@ object TargetDiscovery {
 
   private val KNOWN_DOWNLOADERS =
       mapOf(
+          "com.misterdownloadmanager.android" to "Mister Download Manager",
           "cc.nanio.tug" to "Tug Downloader (Open Source)",
           "com.tachibana.downloader" to "Download Navi (Open Source)",
           "idm.internet.download.manager" to "1DM",

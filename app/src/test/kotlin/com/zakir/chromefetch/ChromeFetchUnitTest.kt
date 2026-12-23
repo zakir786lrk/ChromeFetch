@@ -1,5 +1,6 @@
 package com.zakir.chromefetch
 
+import com.zakir.chromefetch.config.DownloaderRouter
 import com.zakir.chromefetch.config.FetchConfig
 import com.zakir.chromefetch.download.ChromeHeaderStore
 import com.zakir.chromefetch.download.PublicDownloads
@@ -49,5 +50,16 @@ class ChromeFetchUnitTest {
   fun parsePackageSetTrimsAndDeduplicates() {
     val parsed = FetchConfig.parsePackageSet(" com.foo.app , , com.bar.app , com.foo.app ")
     assertEquals(setOf("com.foo.app", "com.bar.app"), parsed)
+  }
+
+  @Test
+  fun mdmPackageAndMimeResolutionWork() {
+    assertTrue(DownloaderRouter.isMdmPackage("com.misterdownloadmanager.android"))
+    assertTrue(DownloaderRouter.isMdmPackage("com.misterdownloadmanager.android.debug"))
+    assertFalse(DownloaderRouter.isMdmPackage("com.dv.adm"))
+    assertEquals("*/*", DownloaderRouter.resolveMdmMimeType(""))
+    assertEquals("*/*", DownloaderRouter.resolveMdmMimeType("   "))
+    assertEquals("*/*", DownloaderRouter.resolveMdmMimeType("*/*"))
+    assertEquals("application/zip", DownloaderRouter.resolveMdmMimeType(" application/zip "))
   }
 }

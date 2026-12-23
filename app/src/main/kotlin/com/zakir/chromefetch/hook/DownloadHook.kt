@@ -70,6 +70,7 @@ object DownloadHook {
 
   private val capturedItems = Collections.synchronizedMap(WeakHashMap<Any, CapturedItem>())
   private val seenKeys = Collections.synchronizedSet(LinkedHashSet<String>())
+  private val cancelledKeys = Collections.synchronizedSet(HashSet<String>())
   private val recentUrls = ConcurrentHashMap<String, Long>()
 
   fun updateContext(ctx: Context?, pkg: String) {
@@ -365,14 +366,14 @@ object DownloadHook {
   ): Boolean {
     val captured = capturedItems[item] ?: extractItemFallback(item) ?: return false
     val ipcCtx = appContext ?: activityContext?.get() ?: return false
-    val config = DownloaderRouter.fetchConfig(ipcCtx)
+    val config = DownloaderRouter.fetchConfig(ipcCtx) ?: return false
     if (!config.enabled) return false
     if (!shouldIntercept(captured, config.minSizeMb)) return false
 
     val key = "${captured.nameSpace}:${captured.id}"
     if (!markSeen(key)) {
-      // Suppress subsequent updates for a download we already handed off and cancelled.
-      return config.cancelChromeDownload
+      // Suppress subsequent updates only for downloads we actually handed off and cancelled.
+      return key in cancelledKeys
     }
 
     val targetUrl = captured.url.ifBlank { captured.originalUrl }
@@ -393,6 +394,7 @@ object DownloadHook {
     XposedApi.log("Route result=$routed cancelChrome=${config.cancelChromeDownload}")
     if (!routed || !config.cancelChromeDownload) return false
 
+    cancelledKeys.add(key)
     cancelChromeDownload(
         ipcCtx, bridge, captured, contentIdCtor, cancelMethod, removeMethod)
     return true
@@ -513,7 +515,7 @@ object DownloadHook {
 
     enqueue.hookBefore { param ->
       val ipcCtx = appContext ?: activityContext?.get() ?: return@hookBefore
-      val config = DownloaderRouter.fetchConfig(ipcCtx)
+      val config = DownloaderRouter.fetchConfig(ipcCtx) ?: return@hookBefore
       if (!config.enabled) return@hookBefore
 
       val args = param.args
@@ -572,7 +574,7 @@ object DownloadHook {
         return@hookBefore
       }
 
-      val config = DownloaderRouter.fetchConfig(dmCtx)
+      val config = DownloaderRouter.fetchConfig(dmCtx) ?: return@hookBefore
       if (!config.enabled || !config.interceptDownloadManager) return@hookBefore
       if (pkg in config.disabledDmPackages) return@hookBefore
 
@@ -696,7 +698,10 @@ object DownloadHook {
       if (!seenKeys.add(key)) return false
       if (seenKeys.size > 256) {
         val first = seenKeys.firstOrNull()
-        if (first != null) seenKeys.remove(first)
+        if (first != null) {
+          seenKeys.remove(first)
+          cancelledKeys.remove(first)
+        }
       }
       return true
     }

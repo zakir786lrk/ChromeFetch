@@ -45,8 +45,11 @@ class BridgeProvider : ContentProvider() {
     return when (method) {
       "ping" -> Bundle().apply { putBoolean("ok", true) }
       "warmup" -> {
-        TugRuntime.ensureInitialized(ctx)
-        Bundle().apply { putBoolean("ok", true) }
+        val config = FetchConfig.load(ctx)
+        if (config.target == FetchConfig.TARGET_BUILTIN || config.target == FetchConfig.TARGET_ASK) {
+          TugRuntime.ensureInitialized(ctx)
+        }
+        config.toBundle().apply { putBoolean("ok", true) }
       }
       "reportScopedApp" -> {
         val pkg = extras?.getString("package").orEmpty()
@@ -54,10 +57,7 @@ class BridgeProvider : ContentProvider() {
         ScopedAppsStore.record(ctx, pkg, label)
         Bundle().apply { putBoolean("ok", true) }
       }
-      "getConfig" -> {
-        TugRuntime.ensureInitialized(ctx)
-        FetchConfig.load(ctx).toBundle()
-      }
+      "getConfig" -> FetchConfig.load(ctx).toBundle()
       "enqueueDownload" -> {
         val request = DownloadRequest.fromBundle(extras)
         val threads = extras?.getInt("threads", FetchConfig.load(ctx).threads) ?: 8

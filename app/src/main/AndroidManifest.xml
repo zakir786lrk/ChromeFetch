@@ -11,6 +11,8 @@
             <data android:scheme="https" />
         </intent>
         <package android:name="cc.nanio.tug" />
+        <package android:name="com.misterdownloadmanager.android" />
+        <package android:name="com.misterdownloadmanager.android.debug" />
         <package android:name="com.tachibana.downloader" />
         <package android:name="idm.internet.download.manager" />
         <package android:name="idm.internet.download.manager.plus" />

@@ -1,6 +1,6 @@
 name=ChromeFetch
-version=1.0.6
-versionCode=7
+version=1.0.7
+versionCode=8
 author=zakir786lrk
 description=Routes Chrome downloads to a built-in multi-thread engine or any 3rd-party downloader
 minApiVersion=100
